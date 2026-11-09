@@ -3,7 +3,6 @@
 //! stream, writes a 2-byte length-prefixed query with a zeroed DNS ID (per
 //! RFC 9250 section 4.2.1), and reads a length-prefixed response.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -91,33 +90,22 @@ impl DoqUpstream {
         }
 
         let fut = async {
-            let (mut send, mut recv) = conn
-                .open_bi()
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
+            let (mut send, mut recv) = conn.open_bi().await?;
 
             let len = (req_bytes.len() as u16).to_be_bytes();
-            send.write_all(&len)
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
-            send.write_all(&req_bytes)
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
+            send.write_all(&len).await?;
+            send.write_all(&req_bytes).await?;
             send.finish().map_err(|e| DohError::Quic(e.to_string()))?;
 
             let mut len_buf = [0u8; 2];
-            recv.read_exact(&mut len_buf)
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
+            recv.read_exact(&mut len_buf).await?;
             let resp_len = u16::from_be_bytes(len_buf) as usize;
             if resp_len > MAX_MSG_SIZE {
                 return Err(DohError::InvalidResponse("response too large".into()));
             }
 
             let mut resp_buf = vec![0u8; resp_len];
-            recv.read_exact(&mut resp_buf)
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
+            recv.read_exact(&mut resp_buf).await?;
 
             let mut resp = Message::from_bytes(&resp_buf)
                 .map_err(|e| DohError::InvalidResponse(format!("unpacking response: {e}")))?;
@@ -174,33 +162,8 @@ impl DoqUpstream {
             vec![DOQ_ALPN.to_vec()],
         );
 
-        dial_quic(addr, &self.host, Arc::new(tls_config)).await
+        crate::client::quic::dial(addr, &self.host, Arc::new(tls_config)).await
     }
-}
-
-async fn dial_quic(
-    addr: SocketAddr,
-    server_name: &str,
-    tls_config: Arc<tokio_rustls::rustls::ClientConfig>,
-) -> Result<quinn::Connection, DohError> {
-    let mut endpoint = quinn::Endpoint::client(if addr.is_ipv4() {
-        "0.0.0.0:0".parse().unwrap()
-    } else {
-        "[::]:0".parse().unwrap()
-    })
-    .map_err(|e| DohError::Quic(e.to_string()))?;
-
-    let client_config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from((*tls_config).clone())
-            .map_err(|e| DohError::Quic(e.to_string()))?,
-    ));
-    endpoint.set_default_client_config(client_config);
-
-    let connecting = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| DohError::Quic(e.to_string()))?;
-
-    connecting.await.map_err(|e| DohError::Quic(e.to_string()))
 }
 
 #[cfg(test)]

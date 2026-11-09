@@ -332,6 +332,48 @@ mod tests {
         )
     }
 
+    /// A server config whose connections die after `idle` without traffic,
+    /// standing in for a server with a short idle timeout.
+    fn short_idle_server_config(
+        tls_config: tokio_rustls::rustls::ServerConfig,
+        idle: Duration,
+    ) -> quinn::ServerConfig {
+        let quic_config = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config).unwrap();
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_config));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(idle.try_into().unwrap()));
+        server_config.transport_config(Arc::new(transport));
+        server_config
+    }
+
+    #[tokio::test]
+    async fn client_reconnects_after_the_server_idles_the_connection_out() {
+        let config = short_idle_server_config(server_tls_config(), Duration::from_millis(300));
+        let endpoint = bind_quic_server("127.0.0.1:0".parse().unwrap(), config).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        tokio::spawn(accept_loop(
+            endpoint,
+            echo_handler(),
+            no_credentials(),
+            any_path(),
+        ));
+
+        let upstream = client_for(addr, "/dns-query", None);
+        upstream
+            .exchange(&make_query(1, "example.com."))
+            .await
+            .unwrap();
+
+        // The cached connection times out; the next exchange must retry on
+        // a fresh one rather than fail.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let resp = upstream
+            .exchange(&make_query(2, "example.com."))
+            .await
+            .unwrap();
+        assert_eq!(resp.metadata.id, 2);
+    }
+
     #[tokio::test]
     async fn roundtrips_through_doh_upstream_client_over_http3() {
         let addr = serve(

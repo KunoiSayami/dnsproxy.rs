@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use h3::client::SendRequest;
-use h3_quinn::quinn;
 use hickory_proto::op::Message;
 use http::Request;
 use tokio::sync::Mutex;
 
+use crate::client::quic::dial as dial_quic;
 use crate::client::wire::{decode_response, encode_request};
 use crate::error::DohError;
 
@@ -63,9 +63,7 @@ impl Http3Transport {
         .await?;
 
         let quinn_conn = h3_quinn::Connection::new(quic_conn);
-        let (mut driver, send_request) = h3::client::new(quinn_conn)
-            .await
-            .map_err(|e| DohError::Quic(e.to_string()))?;
+        let (mut driver, send_request) = h3::client::new(quinn_conn).await?;
 
         tokio::spawn(async move {
             let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
@@ -119,19 +117,10 @@ impl Http3Transport {
         );
 
         let fut = async {
-            let mut stream = sender
-                .send_request(http_req)
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
-            stream
-                .finish()
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
+            let mut stream = sender.send_request(http_req).await?;
+            stream.finish().await?;
 
-            let resp = stream
-                .recv_response()
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?;
+            let resp = stream.recv_response().await?;
 
             if !resp.status().is_success() {
                 return Err(DohError::UnexpectedStatus {
@@ -141,11 +130,7 @@ impl Http3Transport {
             }
 
             let mut body = Vec::new();
-            while let Some(chunk) = stream
-                .recv_data()
-                .await
-                .map_err(|e| DohError::Quic(e.to_string()))?
-            {
+            while let Some(chunk) = stream.recv_data().await? {
                 use bytes::Buf;
                 let mut chunk = chunk;
                 body.extend_from_slice(chunk.copy_to_bytes(chunk.remaining()).as_ref());
@@ -166,31 +151,6 @@ impl Http3Transport {
 
         decode_response(&body, req, original_id)
     }
-}
-
-async fn dial_quic(
-    addr: SocketAddr,
-    server_name: &str,
-    tls_config: Arc<rustls::ClientConfig>,
-) -> Result<quinn::Connection, DohError> {
-    let mut endpoint = quinn::Endpoint::client(if addr.is_ipv4() {
-        "0.0.0.0:0".parse().unwrap()
-    } else {
-        "[::]:0".parse().unwrap()
-    })
-    .map_err(|e| DohError::Quic(e.to_string()))?;
-
-    let client_config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from((*tls_config).clone())
-            .map_err(|e| DohError::Quic(e.to_string()))?,
-    ));
-    endpoint.set_default_client_config(client_config);
-
-    let connecting = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| DohError::Quic(e.to_string()))?;
-
-    connecting.await.map_err(|e| DohError::Quic(e.to_string()))
 }
 
 /// Races a QUIC handshake against a TLS handshake to `addr` and returns

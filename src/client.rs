@@ -13,6 +13,8 @@ pub mod doq;
 pub mod dot;
 pub mod plain_tcp;
 pub mod plain_udp;
+#[cfg(any(feature = "http3", feature = "doq"))]
+pub mod quic;
 pub mod upstream;
 pub mod upstream_config;
 pub mod upstream_url;

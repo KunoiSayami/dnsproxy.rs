@@ -102,6 +102,9 @@ pub struct UpstreamCounters {
     err: u64,
     proto: BTreeMap<&'static str, u64>,
     errors: BTreeMap<&'static str, u64>,
+    /// Response codes of the successful exchanges, whether or not the
+    /// upstream's answer was the one the client got.
+    rcodes: BTreeMap<Cow<'static, str>, u64>,
     latency: LatencyHistogram,
 }
 
@@ -110,9 +113,15 @@ impl UpstreamCounters {
         self.sent += 1;
     }
 
-    pub(crate) fn record_ok(&mut self, transport: &'static str, latency: Duration) {
+    pub(crate) fn record_ok(
+        &mut self,
+        transport: &'static str,
+        rcode: ResponseCode,
+        latency: Duration,
+    ) {
         self.ok += 1;
         *self.proto.entry(transport).or_default() += 1;
+        *self.rcodes.entry(rcode_name(rcode)).or_default() += 1;
         self.latency.record(latency);
     }
 
@@ -152,6 +161,9 @@ impl UpstreamCounters {
         for (k, v) in &other.errors {
             *self.errors.entry(k).or_default() += v;
         }
+        for (k, v) in &other.rcodes {
+            *self.rcodes.entry(k.clone()).or_default() += v;
+        }
         self.latency.merge(&other.latency);
     }
 
@@ -168,6 +180,10 @@ impl UpstreamCounters {
             (
                 "errors",
                 Value::counts(self.errors.iter().map(|(k, v)| (k, *v))),
+            ),
+            (
+                "rcodes",
+                Value::counts(self.rcodes.iter().map(|(k, v)| (k, *v))),
             ),
         ];
         if !self.latency.is_empty() {
@@ -750,6 +766,23 @@ mod tests {
         let diag = &line[line.find(r#""diag":"#).unwrap()..];
         assert!(diag.starts_with(r#""diag":{""#), "{line}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upstream_counters_report_response_codes_per_upstream() {
+        let ms = Duration::from_millis(5);
+        let mut a = UpstreamCounters::default();
+        a.record_ok("h3", ResponseCode::NoError, ms);
+        a.record_ok("h3", ResponseCode::ServFail, ms);
+        let mut b = UpstreamCounters::default();
+        b.record_ok("udp", ResponseCode::ServFail, ms);
+        a.merge(&b);
+
+        let json = a.to_json(Role::Default).to_compact_string();
+        assert!(
+            json.contains(r#""rcodes":{"NOERROR":1,"SERVFAIL":2}"#),
+            "{json}"
+        );
     }
 
     #[test]

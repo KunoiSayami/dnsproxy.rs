@@ -315,7 +315,10 @@ impl TrackedUpstream {
         {
             let transport = self.upstream.transport();
             match &result {
-                Ok(_) => self.counters().record_ok(transport, elapsed),
+                Ok(resp) => {
+                    let rcode = resp.metadata.response_code;
+                    self.counters().record_ok(transport, rcode, elapsed);
+                }
                 Err(e) => self.counters().record_err(transport, error_kind(e)),
             }
         }

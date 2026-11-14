@@ -429,6 +429,16 @@
       return [{ text: short(k), color: colorOf[k] || (v.role === "domain" ? "var(--series-5)" : "var(--other)") }, v.role, fmtInt(v.sent), fmtInt(v.ok), fmtInt(err), pct(err, done, 2), sf, h3, fmtMs(v.latency?.p50), fmtMs(v.latency?.p90), fmtMs(v.latency?.p99), kinds];
     }));
     const counts = (obj) => { const tot = Object.values(obj || {}).reduce((s, v) => s + v, 0); return Object.entries(obj || {}).map(([k, v]) => [k, fmtInt(v), pct(v, tot)]); };
+    // queries by DoH login (only in records written since dnsproxy.rs 9b6e71a)
+    const lq = d.login_queries || 0;
+    $("users-note").textContent = !lq
+      ? "No login counts in this range. dnsproxy.rs records them from the build with per-login stats onwards."
+      : lq < d.queries
+        ? `DoH/DoH3 username each query authenticated as. Covers ${fmtInt(lq)} of ${fmtInt(d.queries)} queries; older records have no login counts.`
+        : "DoH/DoH3 username each query authenticated as.";
+    const loginRows = Object.entries(d.users || {}).map(([k, v]) => [k, fmtInt(v), pct(v, lq)]);
+    if (d.anonymous) loginRows.push(["(no login)", fmtInt(d.anonymous), pct(d.anonymous, lq)]);
+    table($("users-table"), ["login", "queries", "share"], loginRows);
     table($("rcode-table"), ["code", "count", "share"], counts(d.rcode));
     table($("qtype-table"), ["type", "count", "share"], counts(d.qtype).slice(0, 12));
 

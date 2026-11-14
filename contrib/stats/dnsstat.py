@@ -566,6 +566,9 @@ class Merged:
         self.first = self.last = None
         self.queries = 0
         self.clients_max = 0
+        self.users: Counter = Counter()  # queries by DoH login (Rust records since 9b6e71a)
+        self.anonymous = 0
+        self.login_queries = 0  # queries in records that carry the login split
         self.qtype: Counter = Counter()
         self.rcode: Counter = Counter()
         self.answered: Counter = Counter()
@@ -584,6 +587,10 @@ class Merged:
         self.last = rec["ts"]
         self.queries += rec["queries"]
         self.clients_max = max(self.clients_max, rec["clients"])
+        if "users" in rec:
+            self.users.update(rec["users"])
+            self.anonymous += rec.get("anonymous", 0)
+            self.login_queries += rec["queries"]
         self.qtype.update(rec["qtype"])
         self.rcode.update(rec["rcode"])
         self.answered.update(rec["answered_by"])
@@ -615,6 +622,9 @@ class Merged:
             "queries": self.queries,
             "qps": round(self.queries / self.seconds, 3) if self.seconds else None,
             "clients_max": self.clients_max,
+            "users": dict(self.users.most_common()),
+            "anonymous": self.anonymous,
+            "login_queries": self.login_queries,
             "qtype": dict(self.qtype.most_common()),
             "rcode": dict(self.rcode.most_common()),
             "answered_by": {k: {"role": self.role(k), "count": v, "latency": self.lat[k].to_json() if k in self.lat else None} for k, v in self.answered.most_common()},
@@ -661,6 +671,9 @@ def print_report(m: Merged) -> None:
     print("Rcode    " + ", ".join(f"{k} {pct_str(v, sum(m.rcode.values()))}" for k, v in m.rcode.most_common(6)))
     print("Qtype    " + ", ".join(f"{k} {pct_str(v, sum(m.qtype.values()))}" for k, v in m.qtype.most_common(6)))
     u = m.uncached
+    if m.login_queries:
+        part = "" if m.login_queries == m.queries else f" (of the {m.login_queries:,} queries with login counts)"
+        print("Logins   " + ", ".join(f"{k} {pct_str(v, m.login_queries)}" for k, v in m.users.most_common(6)) + (f", no login {pct_str(m.anonymous, m.login_queries)}" if m.anonymous else "") + part)
     print(f"Latency  uncached end-to-end p50 {fmt_ms(u.pct(0.5))} / p90 {fmt_ms(u.pct(0.9))} / p99 {fmt_ms(u.pct(0.99))} ms (n={u.n:,})")
     print()
     print("Answered by (end-to-end latency, ms)")

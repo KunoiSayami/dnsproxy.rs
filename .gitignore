@@ -12,3 +12,5 @@ target/
 config/*
 !config/*.default
 *.upstream
+
+__pycache__

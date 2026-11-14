@@ -4,6 +4,9 @@
 //! sends Basic Auth (`doh.rs`'s `basic_auth_header`) but on the receiving
 //! side instead.
 
+use std::future::Future;
+use std::sync::Arc;
+
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -18,12 +21,37 @@ const GO_STD_ENCODING: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
 );
 
+tokio::task_local! {
+    /// The username the DoH/DoH3 request being handled authenticated as,
+    /// `None` when no credentials are configured. Set by the listener
+    /// around the handler call and read by [`crate::stats::Stats::wrap`].
+    static AUTHENTICATED_USER: Option<Arc<str>>;
+}
+
+/// Runs `fut` (the handler for one request) with `user` as the request's
+/// authenticated username; see [`authenticated_user`].
+pub(crate) fn with_authenticated_user<F: Future>(
+    user: Option<Arc<str>>,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    AUTHENTICATED_USER.scope(user, fut)
+}
+
+/// The username the request being handled authenticated as. `None` for a
+/// request that didn't log in: plain DNS, DoT, DoQ and DNSCrypt, or DoH
+/// and DoH3 with no credentials configured.
+#[cfg_attr(not(feature = "stats"), allow(dead_code))]
+pub(crate) fn authenticated_user() -> Option<Arc<str>> {
+    AUTHENTICATED_USER.try_with(Clone::clone).ok().flatten()
+}
+
 /// A set of valid `username:password` credentials for the DoH/DoH3
-/// listeners. Any one matching pair authenticates a request; all
-/// authenticated requests are treated identically (no per-user routing).
+/// listeners. Any one matching pair authenticates a request; beyond
+/// recording the username in the stats, all authenticated requests are
+/// treated identically (no per-user routing).
 #[derive(Default)]
 pub struct Credentials {
-    pairs: Vec<(String, String)>,
+    pairs: Vec<(Arc<str>, String)>,
 }
 
 impl Credentials {
@@ -31,7 +59,10 @@ impl Credentials {
     /// from repeated `--doh-auth` flags or lines of a `--doh-auth-file`.
     pub fn new(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
         Self {
-            pairs: pairs.into_iter().collect(),
+            pairs: pairs
+                .into_iter()
+                .map(|(user, pass)| (user.into(), pass))
+                .collect(),
         }
     }
 
@@ -45,13 +76,17 @@ impl Credentials {
     /// if present) carries one of the configured credentials, parsed as Go's
     /// `Request.BasicAuth` does (see [`parse_basic_auth`]).
     pub fn is_authorized(&self, authorization: Option<&str>) -> bool {
-        authorization
-            .and_then(parse_basic_auth)
-            .is_some_and(|(user, pass)| {
-                self.pairs.iter().any(|(u, p)| {
-                    u.as_bytes() == user.as_slice() && p.as_bytes() == pass.as_slice()
-                })
-            })
+        self.authenticate(authorization).is_some()
+    }
+
+    /// Like [`Self::is_authorized`], but returns the username of the
+    /// matching credential.
+    pub fn authenticate(&self, authorization: Option<&str>) -> Option<Arc<str>> {
+        let (user, pass) = authorization.and_then(parse_basic_auth)?;
+        self.pairs
+            .iter()
+            .find(|(u, p)| u.as_bytes() == user.as_slice() && p.as_bytes() == pass.as_slice())
+            .map(|(u, _)| Arc::clone(u))
     }
 
     /// Parses one `user:password` pair, as given on the `--doh-auth` flag or
@@ -128,6 +163,26 @@ mod tests {
 
         assert!(creds.is_authorized(Some(&alice_header)));
         assert!(creds.is_authorized(Some(&bob_header)));
+    }
+
+    #[test]
+    fn authenticate_returns_the_matching_username() {
+        let creds = Credentials::new([
+            ("alice".to_owned(), "secret1".to_owned()),
+            ("bob".to_owned(), "secret2".to_owned()),
+        ]);
+        assert_eq!(
+            creds
+                .authenticate(Some(&basic("Basic", "bob:secret2")))
+                .as_deref(),
+            Some("bob")
+        );
+        // Right username, other user's password.
+        assert_eq!(
+            creds.authenticate(Some(&basic("Basic", "bob:secret1"))),
+            None
+        );
+        assert_eq!(creds.authenticate(None), None);
     }
 
     #[test]

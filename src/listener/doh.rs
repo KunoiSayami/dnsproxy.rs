@@ -18,7 +18,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::client::wire::{decode_request, encode_response};
 use crate::error::DohError;
-use crate::listener::doh_auth::Credentials;
+use crate::listener::doh_auth::{Credentials, with_authenticated_user};
 use crate::listener::doh_routes::DohRoutes;
 use crate::listener::io::{Handler, bind_tcp};
 use crate::listener::rejections::{self, Listener, Rejection};
@@ -163,13 +163,14 @@ async fn handle_request_inner(
         return Ok(error_response(StatusCode::NOT_FOUND));
     }
 
+    let mut user = None;
     if !credentials.is_empty() {
-        let authorized = req
+        user = req
             .headers()
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| credentials.is_authorized(Some(v)));
-        if !authorized {
+            .and_then(|v| credentials.authenticate(Some(v)));
+        if user.is_none() {
             rejections::note(Listener::Https, Rejection::Unauthorized, peer);
             return Ok(unauthorized_response());
         }
@@ -198,7 +199,7 @@ async fn handle_request_inner(
     };
 
     let query = decode_request(dns_param.as_deref(), &body)?;
-    let resp = handler(query).await?;
+    let resp = with_authenticated_user(user, handler(query)).await?;
     let bytes = encode_response(&resp)?;
 
     Response::builder()

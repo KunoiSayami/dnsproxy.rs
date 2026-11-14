@@ -6,6 +6,13 @@
 //!
 //! Like `dnsstat.py`, it never stores query names or client addresses. The
 //! `clients` field is always 0, since handlers never see client addresses.
+//!
+//! Queries are also counted by DoH/DoH3 login: `users` maps each username
+//! (from `--doh-auth`) to its query count, and `anonymous` counts the
+//! rest (other transports, or no credentials configured). Only a request
+//! that authenticated is ever attributed to a name, so `users` holds at
+//! most the configured usernames. These two top-level keys are not in
+//! `dnsstat.py`'s schema.
 
 pub mod clock;
 pub mod histogram;
@@ -63,6 +70,17 @@ impl Source {
             Self::Upstream(label) => label,
         }
     }
+}
+
+/// The username the request being handled logged in as, if any.
+#[cfg(feature = "doh-server")]
+fn authenticated_user() -> Option<Arc<str>> {
+    crate::listener::doh_auth::authenticated_user()
+}
+
+#[cfg(not(feature = "doh-server"))]
+fn authenticated_user() -> Option<Arc<str>> {
+    None
 }
 
 /// Records `source` as what answered the query being handled. Does nothing
@@ -202,6 +220,10 @@ struct Interval {
     qtype: BTreeMap<Cow<'static, str>, u64>,
     rcode: BTreeMap<Cow<'static, str>, u64>,
     answered: BTreeMap<Source, u64>,
+    /// Queries by the DoH/DoH3 username they logged in as.
+    users: BTreeMap<Arc<str>, u64>,
+    /// Queries that weren't logged in.
+    anonymous: u64,
     latency_all: LatencyHistogram,
     latency: BTreeMap<Source, LatencyHistogram>,
     /// The DoH/DoH3 rejection counters when the interval started; the next
@@ -219,6 +241,8 @@ impl Interval {
             qtype: BTreeMap::new(),
             rcode: BTreeMap::new(),
             answered: BTreeMap::new(),
+            users: BTreeMap::new(),
+            anonymous: 0,
             latency_all: LatencyHistogram::default(),
             latency: BTreeMap::new(),
             #[cfg(feature = "doh-server")]
@@ -273,6 +297,7 @@ impl Stats {
             let stats = Arc::clone(&stats);
             let handler = Arc::clone(&handler);
             Box::pin(async move {
+                let user = authenticated_user();
                 let qtype = req.queries.first().map(|q| qtype_name(q.query_type()));
                 let start = Instant::now();
                 let (result, source) = ANSWERED_BY
@@ -290,7 +315,7 @@ impl Stats {
                     .as_ref()
                     .ok()
                     .map(|resp| rcode_name(resp.metadata.response_code));
-                stats.record_query(proto, qtype, rcode, source, start.elapsed());
+                stats.record_query(proto, user, qtype, rcode, source, start.elapsed());
                 result
             })
         })
@@ -299,6 +324,7 @@ impl Stats {
     fn record_query(
         &self,
         proto: &'static str,
+        user: Option<Arc<str>>,
         qtype: Option<Cow<'static, str>>,
         rcode: Option<Cow<'static, str>>,
         source: Source,
@@ -306,6 +332,10 @@ impl Stats {
     ) {
         let mut cur = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         cur.queries += 1;
+        match user {
+            Some(user) => *cur.users.entry(user).or_default() += 1,
+            None => cur.anonymous += 1,
+        }
         *cur.proto.entry(proto).or_default() += 1;
         if let Some(qtype) = qtype {
             *cur.qtype.entry(qtype).or_default() += 1;
@@ -377,6 +407,11 @@ impl Stats {
             ),
             ("queries", Value::Int(cur.queries)),
             ("clients", Value::Int(0)),
+            (
+                "users",
+                Value::counts(cur.users.iter().map(|(k, v)| (k, *v))),
+            ),
+            ("anonymous", Value::Int(cur.anonymous)),
             (
                 "proto",
                 Value::counts(cur.proto.iter().map(|(k, v)| (k, *v))),
@@ -657,6 +692,40 @@ mod tests {
         // The interval was reset.
         let (_, line) = stats.take_record(SystemTime::now());
         assert!(line.contains(r#""queries":0"#), "{line}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "doh-server")]
+    #[tokio::test]
+    async fn counts_queries_by_login() {
+        use crate::listener::doh_auth::with_authenticated_user;
+
+        let dir = temp_dir("users");
+        let stats =
+            Arc::new(Stats::new(dir.clone(), Duration::from_secs(300), 30, Vec::new()).unwrap());
+        let handler = stats.wrap(answering(None, ResponseCode::NoError), "https");
+
+        for user in ["alice", "alice", "bob"] {
+            with_authenticated_user(Some(user.into()), handler(query(RecordType::A)))
+                .await
+                .unwrap();
+        }
+        // No login: DoH without credentials, or another transport.
+        with_authenticated_user(None, handler(query(RecordType::A)))
+            .await
+            .unwrap();
+        handler(query(RecordType::A)).await.unwrap();
+
+        let (_, line) = stats.take_record(SystemTime::now());
+        assert!(line.contains(r#""queries":5"#), "{line}");
+        assert!(
+            line.contains(r#""users":{"alice":2,"bob":1},"anonymous":2"#),
+            "{line}"
+        );
+
+        // The interval was reset.
+        let (_, line) = stats.take_record(SystemTime::now());
+        assert!(line.contains(r#""users":{},"anonymous":0"#), "{line}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

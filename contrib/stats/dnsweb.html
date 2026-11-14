@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>DNS stats</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="dnsweb.css">
+<script src="dnsweb.js" defer></script>
+</head>
+<body>
+<main class="viz-root">
+  <header class="top">
+    <div>
+      <h1>DNS</h1>
+      <p class="sub" id="freshness">Loading…</p>
+    </div>
+    <nav class="filters" aria-label="Time range">
+      <button type="button" data-range="6h">6 h</button>
+      <button type="button" data-range="24h">24 h</button>
+      <button type="button" data-range="3d">3 d</button>
+      <button type="button" data-range="7d">7 d</button>
+      <button type="button" data-range="30d">30 d</button>
+    </nav>
+  </header>
+
+  <p class="banner" id="banner" hidden></p>
+
+  <div id="content">
+    <section class="tiles" id="tiles" aria-label="Totals for the selected range"></section>
+
+    <section class="card">
+      <h2>Queries by answer source</h2>
+      <p class="note" id="queries-note"></p>
+      <div class="legend" id="queries-legend"></div>
+      <div class="chart" id="queries-chart"></div>
+      <details data-table="queries"><summary>Table view</summary><div class="tablewrap"></div></details>
+    </section>
+
+    <section class="card">
+      <h2>Uncached latency, end to end</h2>
+      <p class="note">Time from receiving a query to answering it, for answers that came from an upstream. ms.</p>
+      <div class="legend" id="latency-legend"></div>
+      <div class="chart" id="latency-chart"></div>
+      <details data-table="latency"><summary>Table view</summary><div class="tablewrap"></div></details>
+    </section>
+
+    <section class="card">
+      <h2>Upstream exchange time, p50</h2>
+      <p class="note">Median time each default upstream took to answer. ms.</p>
+      <div class="legend" id="ups-legend"></div>
+      <div class="chart" id="ups-chart"></div>
+      <details data-table="ups"><summary>Table view</summary><div class="tablewrap"></div></details>
+    </section>
+
+    <div class="pair">
+      <section class="card">
+        <h2>Upstream errors + SERVFAIL</h2>
+        <p class="note">Default upstreams, excluding cancelled hedges.</p>
+        <div class="chart small" id="errors-chart"></div>
+        <details data-table="errors"><summary>Table view</summary><div class="tablewrap"></div></details>
+      </section>
+      <section class="card">
+        <h2>Rejected requests</h2>
+        <p class="note">Wrong or missing credentials (HTTP 401) and other refusals.</p>
+        <div class="chart small" id="rejected-chart"></div>
+        <details data-table="rejected"><summary>Table view</summary><div class="tablewrap"></div></details>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>Answer share</h2>
+      <div class="segbar" id="share-bar"></div>
+      <div class="legend" id="share-legend"></div>
+    </section>
+
+    <section class="card">
+      <h2>Upstreams</h2>
+      <div class="tablewrap" id="ups-table"></div>
+    </section>
+
+    <div class="pair">
+      <section class="card"><h2>Response codes</h2><div class="tablewrap" id="rcode-table"></div></section>
+      <section class="card"><h2>Query types</h2><div class="tablewrap" id="qtype-table"></div></section>
+    </div>
+  </div>
+  <div class="tooltip" id="tooltip" role="status" hidden></div>
+</main>
+</body>
+</html>

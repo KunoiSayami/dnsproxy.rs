@@ -13,7 +13,7 @@ use http::{Method, Request, Response, StatusCode};
 use crate::client::wire::{decode_request, encode_response};
 use crate::error::DohError;
 use crate::listener::doh::find_dns_param;
-use crate::listener::doh_auth::Credentials;
+use crate::listener::doh_auth::{Credentials, with_authenticated_user};
 use crate::listener::doh_routes::DohRoutes;
 use crate::listener::io::{Handler, bind_quic_server};
 use crate::listener::rejections::{self, Listener, Rejection};
@@ -151,13 +151,14 @@ async fn handle_request(
         return send_response(&mut stream, StatusCode::NOT_FOUND, Bytes::new()).await;
     }
 
+    let mut user = None;
     if !credentials.is_empty() {
-        let authorized = req
+        user = req
             .headers()
             .get(http::header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| credentials.is_authorized(Some(v)));
-        if !authorized {
+            .and_then(|v| credentials.authenticate(Some(v)));
+        if user.is_none() {
             rejections::note(Listener::H3, Rejection::Unauthorized, peer);
             return send_unauthorized(&mut stream).await;
         }
@@ -195,7 +196,7 @@ async fn handle_request(
         }
     };
 
-    let resp = handler(query).await?;
+    let resp = with_authenticated_user(user, handler(query)).await?;
     let bytes = encode_response(&resp)?;
     send_response(&mut stream, StatusCode::OK, Bytes::from(bytes)).await
 }

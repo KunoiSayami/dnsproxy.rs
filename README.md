@@ -71,7 +71,7 @@ Useful flags:
 | `--bootstrap <addr>` | Server used to resolve upstream hostnames: a plain DNS address, e.g. `1.1.1.1` or `[2606:4700:4700::1111]:53` (port defaults to `53`), or a DoH/DoH3 URL with a literal IP host, e.g. `https://1.1.1.1/dns-query` (`h3://` requires `--http3`). Repeatable; queried in parallel. Defaults to the system resolver. |
 | `--insecure` | Disable TLS certificate verification. |
 | `--prefer-ipv6` | Prefer IPv6 addresses when the bootstrap resolves multiple families. |
-| `--http3` | Allow HTTP/3, in addition to HTTP/1.1 and HTTP/2 (requires the `http3` feature). |
+| `--http3` | Allow HTTP/3, in addition to HTTP/1.1 and HTTP/2 (requires the `http3` feature). Each `https://` upstream races a QUIC handshake against TLS to pick HTTP/3 or HTTP/2; unlike Go dnsproxy, an upstream that settled on HTTP/2 races again in the background every 5 minutes, so it moves to HTTP/3 once QUIC recovers. |
 | `-v`, `--verbose` | Increase logging verbosity (repeatable). |
 | `--log-level <level>` | Default log level when `RUST_LOG` is unset (default `info`). |
 | `--hosts-file-enabled[=<bool>]` | Answer A, AAAA and PTR queries from hosts files before asking any upstream (default `true`, as in Go dnsproxy). Turn off with `--hosts-file-enabled=false`. |

@@ -345,4 +345,74 @@ mod tests {
         assert_eq!(resp.metadata.id, 42);
         assert_eq!(upstream.transport(), "udp");
     }
+
+    /// Forwards TCP connections on a fresh loopback port to `target`.
+    /// Aborting the returned task stops accepting new connections while
+    /// those already forwarded keep running.
+    async fn tcp_forwarder(target: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            loop {
+                let (mut inbound, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+            }
+        });
+        (addr, accept)
+    }
+
+    #[tokio::test]
+    async fn https_upstream_on_http2_reprobes_http3() {
+        // Only DoH over TCP at first: QUIC gets no answer, HTTP/2 is cached.
+        let doh = crate::listener::doh::serve(
+            "127.0.0.1:0".parse().unwrap(),
+            server_tls_config(crate::listener::doh::DOH_ALPN),
+            echo_handler(),
+            Arc::new(Credentials::new([])),
+            Arc::new(DohRoutes::default()),
+        )
+        .await
+        .unwrap();
+        let (addr, accept) = tcp_forwarder(doh).await;
+        let mut upstream = mixed_upstream(addr);
+        upstream.set_h2_reprobe_interval(Duration::ZERO);
+
+        let mut req = Message::new(42, MessageType::Query, OpCode::Query);
+        req.add_query(Query::query(
+            Name::from_str("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        upstream.exchange(&req).await.unwrap();
+        assert_eq!(upstream.transport(), "tcp");
+
+        // HTTP/3 comes up on the same port and new TLS connections are
+        // refused, so QUIC wins any fresh race (on loopback TLS can win
+        // even when both work). The pooled HTTP/2 connection survives.
+        crate::listener::doh3::serve(
+            addr,
+            server_tls_config(crate::listener::doh3::DOH3_ALPN),
+            echo_handler(),
+            Arc::new(Credentials::new([])),
+            Arc::new(DohRoutes::default()),
+        )
+        .await
+        .unwrap();
+        accept.abort();
+        let _ = accept.await;
+
+        // Still over HTTP/2, but starts the re-probe. Had it failed instead,
+        // the error would clear the cache and the loop below would time out.
+        upstream.exchange(&req).await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while upstream.transport() != "udp" {
+            assert!(Instant::now() < deadline, "re-probe never switched to h3");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let resp = upstream.exchange(&req).await.unwrap();
+        assert_eq!(resp.metadata.id, 42);
+    }
 }

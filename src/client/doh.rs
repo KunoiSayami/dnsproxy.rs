@@ -26,6 +26,33 @@ use crate::options::{HttpVersion, Options};
 const DEFAULT_PORT_DOH: u16 = 443;
 const MAX_MSG_SIZE: usize = 65535;
 
+/// How long an upstream that settled on HTTP/2 keeps it before racing
+/// HTTP/3 again. Departs from Go, which only re-runs `probeH3` after an
+/// exchange error: an upstream whose QUIC handshake lost once (say, UDP was
+/// still blocked at boot) would otherwise stay on HTTP/2 for as long as
+/// HTTP/2 keeps working.
+#[cfg(feature = "http3")]
+const H2_REPROBE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// A settled HTTP/3-versus-HTTP/2 race.
+#[cfg(feature = "http3")]
+#[derive(Clone, Copy)]
+struct H3Probe {
+    prefer_h3: bool,
+    /// When the race settled or, for HTTP/2, when the latest re-probe began.
+    probed_at: Instant,
+}
+
+#[cfg(feature = "http3")]
+impl H3Probe {
+    fn now(prefer_h3: bool) -> Self {
+        Self {
+            prefer_h3,
+            probed_at: Instant::now(),
+        }
+    }
+}
+
 /// A DNS-over-HTTPS upstream client (RFC 8484), supporting HTTP/1.1 and
 /// HTTP/2 always, and HTTP/3 behind the `http3` feature: mirrors Go's
 /// `dnsOverHTTPS`, racing a QUIC handshake against TLS (via
@@ -49,9 +76,13 @@ pub struct DohUpstream {
     /// Cached result of racing HTTP/3 against HTTP/2 (mirrors Go caching
     /// `probeH3`'s outcome on the upstream). `None` until the first
     /// exchange; irrelevant when [`Self::http_versions`] names only one of
-    /// the two.
+    /// the two. Shared with the background re-probe that
+    /// [`Self::should_use_http3`] starts once HTTP/2 has been cached for
+    /// [`Self::h2_reprobe_interval`].
     #[cfg(feature = "http3")]
-    prefer_h3: Mutex<Option<bool>>,
+    prefer_h3: Arc<Mutex<Option<H3Probe>>>,
+    #[cfg(feature = "http3")]
+    h2_reprobe_interval: Duration,
 }
 
 impl DohUpstream {
@@ -86,8 +117,16 @@ impl DohUpstream {
             #[cfg(feature = "http3")]
             h3: Mutex::new(None),
             #[cfg(feature = "http3")]
-            prefer_h3: Mutex::new(None),
+            prefer_h3: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "http3")]
+            h2_reprobe_interval: H2_REPROBE_INTERVAL,
         }
+    }
+
+    /// Overrides [`H2_REPROBE_INTERVAL`] so tests needn't wait minutes.
+    #[cfg(all(test, feature = "http3-server"))]
+    pub(crate) fn set_h2_reprobe_interval(&mut self, interval: Duration) {
+        self.h2_reprobe_interval = interval;
     }
 
     /// The upstream's host, as given to [`Self::new`] (no scheme, port, or
@@ -151,7 +190,7 @@ impl DohUpstream {
             if self
                 .prefer_h3
                 .try_lock()
-                .is_ok_and(|prefer| *prefer == Some(true))
+                .is_ok_and(|probe| probe.is_some_and(|p| p.prefer_h3))
             {
                 return "udp";
             }
@@ -201,6 +240,10 @@ impl DohUpstream {
     /// the only version this upstream allows, always false if it isn't
     /// allowed at all, otherwise the cached (or freshly probed) result of
     /// racing a QUIC handshake against TLS, mirroring `dnsOverHTTPS.exchangeHTTPSClient`.
+    ///
+    /// Unlike Go, a cached HTTP/2 result older than
+    /// [`Self::h2_reprobe_interval`] starts a background re-probe; this
+    /// exchange (and any until the re-probe finishes) still uses HTTP/2.
     async fn should_use_http3(&self) -> Result<bool, DohError> {
         let allows_http3 = self.http_versions.contains(&HttpVersion::Http3);
         if !allows_http3 {
@@ -210,33 +253,64 @@ impl DohUpstream {
             return Ok(true);
         }
 
-        if let Some(prefer) = *self.prefer_h3.lock().await {
-            return Ok(prefer);
+        if let Some(probe) = self.prefer_h3.lock().await.as_mut() {
+            if !probe.prefer_h3 && probe.probed_at.elapsed() >= self.h2_reprobe_interval {
+                // Restart the clock under the lock, so concurrent exchanges
+                // don't each start a re-probe.
+                probe.probed_at = Instant::now();
+                self.spawn_h2_reprobe();
+            }
+            return Ok(probe.prefer_h3);
         }
 
-        let addrs = resolve_addrs(
-            &self.host,
-            self.port,
-            self.timeout,
-            self.resolver.as_ref(),
-            self.prefer_ipv6,
-        )
-        .await?;
-        let addr = *addrs
-            .first()
-            .ok_or_else(|| DohError::Bootstrap(format!("no addresses for {}", self.host)))?;
-
-        let prefer = crate::client::doh3::probe_h3(
-            addr,
-            &self.host,
-            Arc::new(self.probe_tls_config()),
-            self.timeout,
-            true,
-        )
-        .await;
-
-        *self.prefer_h3.lock().await = Some(prefer);
+        let prefer = self.race_h3().await?;
+        *self.prefer_h3.lock().await = Some(H3Probe::now(prefer));
         Ok(prefer)
+    }
+
+    /// Races a QUIC handshake against TLS to this upstream's first address,
+    /// owning everything it needs so it can also run detached.
+    #[cfg(feature = "http3")]
+    fn race_h3(&self) -> impl Future<Output = Result<bool, DohError>> + Send + 'static {
+        let host = self.host.clone();
+        let port = self.port;
+        let timeout = self.timeout;
+        let resolver = Arc::clone(&self.resolver);
+        let prefer_ipv6 = self.prefer_ipv6;
+        let tls_config = Arc::new(self.probe_tls_config());
+        async move {
+            let addrs = resolve_addrs(&host, port, timeout, resolver.as_ref(), prefer_ipv6).await?;
+            let addr = *addrs
+                .first()
+                .ok_or_else(|| DohError::Bootstrap(format!("no addresses for {host}")))?;
+            Ok(crate::client::doh3::probe_h3(addr, &host, tls_config, timeout, true).await)
+        }
+    }
+
+    /// Re-races HTTP/3 in the background and switches this upstream to it
+    /// if QUIC now wins. A loss keeps HTTP/2 until the next interval.
+    #[cfg(feature = "http3")]
+    fn spawn_h2_reprobe(&self) {
+        let race = self.race_h3();
+        let slot = Arc::clone(&self.prefer_h3);
+        let addr = self.addr_redacted.clone();
+        tracing::debug!(%addr, "re-probing http/3 for an upstream on http/2");
+        tokio::spawn(async move {
+            match race.await {
+                Ok(true) => {
+                    // An exchange error may have cleared the slot meanwhile;
+                    // the next exchange then probes afresh, so leave it.
+                    if let Some(probe) = slot.lock().await.as_mut()
+                        && !probe.prefer_h3
+                    {
+                        *probe = H3Probe::now(true);
+                        tracing::info!(%addr, "http/3 won the re-probe, switching from http/2");
+                    }
+                }
+                Ok(false) => tracing::debug!(%addr, "http/2 won the re-probe again"),
+                Err(e) => tracing::debug!(%addr, error = %e, "http/3 re-probe failed"),
+            }
+        });
     }
 
     /// The TLS config both HTTP/3 probes use: every configured version's

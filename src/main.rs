@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -9,7 +10,8 @@ use clap::{Parser, ValueEnum};
 use doh_upstream::client::bootstrap::{DohResolver, ParallelResolver, PlainResolver, Resolver};
 use doh_upstream::client::{redact_rule, redact_url};
 use doh_upstream::{
-    Cache, CacheOptions, HttpVersion, Options, UpstreamConfig, UpstreamMode, parse_upstream,
+    Cache, CacheOptions, DohError, HttpVersion, Options, UpstreamConfig, UpstreamMode,
+    parse_upstream,
 };
 
 #[cfg(all(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
@@ -124,6 +126,11 @@ struct Args {
     /// --listen 0.0.0.0:<port> --listen [::]:<port>.
     #[arg(long, conflicts_with = "listen", short = 'p')]
     port: Option<u16>,
+
+    /// Fail startup on any listener bind error. OpenWrt profile builds
+    /// normally warn and continue if at least one listener starts.
+    #[arg(long)]
+    strict_bind: bool,
 
     /// Upstream rule, same syntax as one line of --upstream-file: a plain
     /// upstream (the default, used for anything not matched by a domain
@@ -828,12 +835,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         in_flight.wrap(handler)
     };
 
-    doh_upstream::serve_all_split(
-        &listen_addrs,
-        listener_handler("udp"),
-        listener_handler("tcp"),
-    )
-    .await?;
+    let mut listeners = ListenerStartup {
+        strict: args.strict_bind || !cfg!(openwrt_profile),
+        started: false,
+        failures: Vec::new(),
+    };
+    let udp_handler = listener_handler("udp");
+    let tcp_handler = listener_handler("tcp");
+    listeners
+        .start("plain DNS (UDP and TCP)", &listen_addrs, |addr| {
+            doh_upstream::listener::io::serve_split(addr, udp_handler.clone(), tcp_handler.clone())
+        })
+        .await?;
 
     #[cfg(any(feature = "doq-server", feature = "dot-server", feature = "doh-server"))]
     {
@@ -884,26 +897,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     key,
                     vec![doh_upstream::listener::doq::DOQ_ALPN.to_vec()],
                 )?;
-                tracing::info!(listen = ?quic_addrs, "doq listening");
-                doh_upstream::listener::doq::serve_all(
-                    &quic_addrs,
-                    Arc::new(tls_config),
-                    listener_handler("quic"),
-                )
-                .await?;
+                let tls_config = Arc::new(tls_config);
+                let handler = listener_handler("quic");
+                listeners
+                    .start("DoQ", &quic_addrs, |addr| {
+                        doh_upstream::listener::doq::serve(
+                            addr,
+                            tls_config.clone(),
+                            handler.clone(),
+                        )
+                    })
+                    .await?;
             }
 
             #[cfg(feature = "dot-server")]
             if !tls_addrs.is_empty() {
                 let tls_config =
                     doh_upstream::listener::tls_config::load_server_tls_config(cert, key, vec![])?;
-                tracing::info!(listen = ?tls_addrs, "dot listening");
-                doh_upstream::listener::dot::serve_all(
-                    &tls_addrs,
-                    Arc::new(tls_config),
-                    listener_handler("tls"),
-                )
-                .await?;
+                let tls_config = Arc::new(tls_config);
+                let handler = listener_handler("tls");
+                listeners
+                    .start("DoT", &tls_addrs, |addr| {
+                        doh_upstream::listener::dot::serve(
+                            addr,
+                            tls_config.clone(),
+                            handler.clone(),
+                        )
+                    })
+                    .await?;
             }
 
             #[cfg(feature = "doh-server")]
@@ -923,31 +944,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     doh_upstream::listener::tls_config::load_server_tls_config(cert, key, alpn)?;
                 let tls_config = Arc::new(tls_config);
                 // Log how many paths, never the paths: they're usually secret.
-                tracing::info!(
-                    listen = ?https_addrs,
-                    paths = doh_routes.len(),
-                    "doh listening"
-                );
-                doh_upstream::listener::doh::serve_all(
-                    &https_addrs,
-                    Arc::clone(&tls_config),
-                    listener_handler("https"),
-                    Arc::clone(&doh_credentials),
-                    Arc::clone(&doh_routes),
-                )
-                .await?;
+                tracing::info!(paths = doh_routes.len(), "configured DoH paths");
+                let handler = listener_handler("https");
+                listeners
+                    .start("DoH", &https_addrs, |addr| {
+                        doh_upstream::listener::doh::serve(
+                            addr,
+                            tls_config.clone(),
+                            handler.clone(),
+                            doh_credentials.clone(),
+                            doh_routes.clone(),
+                        )
+                    })
+                    .await?;
 
                 #[cfg(feature = "http3-server")]
                 {
-                    tracing::info!(listen = ?https_addrs, "doh3 listening");
-                    doh_upstream::listener::doh3::serve_all(
-                        &https_addrs,
-                        tls_config,
-                        listener_handler("h3"),
-                        Arc::clone(&doh_credentials),
-                        Arc::clone(&doh_routes),
-                    )
-                    .await?;
+                    let handler = listener_handler("h3");
+                    listeners
+                        .start("DoH3", &https_addrs, |addr| {
+                            doh_upstream::listener::doh3::serve(
+                                addr,
+                                tls_config.clone(),
+                                handler.clone(),
+                                doh_credentials.clone(),
+                                doh_routes.clone(),
+                            )
+                        })
+                        .await?;
                 }
             }
         }
@@ -977,16 +1001,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 now.saturating_add(cert_ttl),
             );
 
-            tracing::info!(listen = ?dnscrypt_addrs, "dnscrypt listening");
-            doh_upstream::listener::dnscrypt::serve_all(
-                &dnscrypt_addrs,
-                &dnscrypt_addrs,
-                Arc::new(server_config),
-                listener_handler("dnscrypt"),
-            )
-            .await?;
+            let server_config = Arc::new(server_config);
+            let handler = listener_handler("dnscrypt");
+            listeners
+                .start("DNSCrypt UDP", &dnscrypt_addrs, |addr| {
+                    doh_upstream::listener::dnscrypt::serve_udp(
+                        addr,
+                        server_config.clone(),
+                        handler.clone(),
+                    )
+                })
+                .await?;
+            listeners
+                .start("DNSCrypt TCP", &dnscrypt_addrs, |addr| {
+                    doh_upstream::listener::dnscrypt::serve_tcp(
+                        addr,
+                        server_config.clone(),
+                        handler.clone(),
+                    )
+                })
+                .await?;
         }
     }
+
+    listeners.finish()?;
 
     // The listeners run in spawned tasks; wait for a stop signal, then shut
     // down gracefully: stop accepting, let in-flight queries finish, and
@@ -1015,6 +1053,102 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+struct ListenerStartup {
+    strict: bool,
+    started: bool,
+    failures: Vec<ListenerBindError>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("binding {protocol} on {addr}: {source}")]
+struct ListenerBindError {
+    protocol: &'static str,
+    addr: SocketAddr,
+    source: std::io::Error,
+}
+
+impl ListenerStartup {
+    async fn start<T, F>(
+        &mut self,
+        protocol: &'static str,
+        addrs: &[SocketAddr],
+        mut serve: impl FnMut(SocketAddr) -> F,
+    ) -> Result<(), Box<dyn std::error::Error>>
+    where
+        F: Future<Output = Result<T, DohError>>,
+    {
+        for &addr in addrs {
+            match serve(addr).await {
+                Ok(_) => self.started = true,
+                Err(DohError::Io(source)) => {
+                    let failure = ListenerBindError {
+                        protocol,
+                        addr,
+                        source,
+                    };
+                    if self.strict {
+                        return Err(failure.to_string().into());
+                    }
+                    self.failures.push(failure);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.started {
+            let details = self
+                .failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            return Err(format!("no listeners started ({})", details.join(", ")).into());
+        }
+        for failure in self.failures {
+            tracing::warn!(protocol = failure.protocol, addr = %failure.addr, error = %failure.source, "skipping listener after bind failure");
+        }
+        Ok(())
+    }
+}
+
 /// How long shutdown waits for in-flight queries, well within systemd's
 /// default 90 s stop timeout (and cngz1's 10 s).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_bind_failures_follow_startup_policy() {
+        let busy = SocketAddr::from(([127, 0, 0, 1], 5353));
+        let free = SocketAddr::from(([127, 0, 0, 1], 5354));
+        let serve = |addr| async move {
+            if addr == busy {
+                return Err(std::io::Error::from(std::io::ErrorKind::AddrInUse).into());
+            }
+            Ok(())
+        };
+
+        for (strict, addrs, should_start) in [
+            (false, vec![busy, free], true),
+            (false, vec![free, busy], true),
+            (false, vec![busy], false),
+            (true, vec![free, busy], false),
+            (true, vec![free], true),
+        ] {
+            let mut listeners = ListenerStartup {
+                strict,
+                started: false,
+                failures: Vec::new(),
+            };
+            let result = listeners.start("plain DNS", &addrs, serve).await;
+            assert_eq!(
+                result.and_then(|_| listeners.finish()).is_ok(),
+                should_start
+            );
+        }
+    }
+}

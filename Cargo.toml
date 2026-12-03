@@ -111,8 +111,8 @@ panic = "abort"
 strip = true
 
 # Size-optimized build for shipping: adds LTO and single-codegen-unit on top
-# of `release`, at the cost of much slower compile times. Use for final
-# builds, not the everyday dev loop: `cargo build --profile dist`.
+# of `release`, at the cost of much slower compile times:
+# `cargo build --profile openwrt`.
 [profile.openwrt]
 inherits = "release"
 lto = true

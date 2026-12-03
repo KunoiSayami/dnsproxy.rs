@@ -65,6 +65,7 @@ Useful flags:
 |---|---|
 | `--listen <addr>` | Address to listen on for plain DNS (UDP+TCP). Repeatable. |
 | `--port <port>` | Shorthand for listening on the IPv4 and IPv6 wildcard addresses on this port. |
+| `--strict-bind` | Fail startup on any listener bind error. |
 | `--upstream-file <path>` | Path to an upstream config file (see above). Upstreams may be DoH URLs (`https://`, or `h3://` for HTTP/3-only, optionally with HTTP Basic Auth as `user:pass@host`), `tls://host[:port]` for DoT (requires the `dot` feature), `quic://host[:port]` for DoQ (requires the `doq` feature), `tcp://host[:port]` for plain DNS-over-TCP, or `udp://host[:port]`/a bare `host[:port]` for plain DNS-over-UDP. |
 | `--upstream-mode <mode>` | How to order the upstreams within a rule before trying them: `ordered` (default) always prefers the first-configured upstream, falling back to later ones only on failure; `round-robin` rotates the starting upstream on each query; `load-balance` prefers whichever upstream has answered fastest recently. |
 | `--timeout <secs>` | Overall timeout for exchanges, bootstrap lookups, and H3 probes (default `10`). |
@@ -170,6 +171,11 @@ publishing.
 cargo check
 cargo test
 ```
+
+Build with `cargo build --profile openwrt` to warn and skip listener
+addresses that fail to bind when at least one listener starts. If every
+listener fails, startup exits with an error. Use `--strict-bind` to make
+any bind failure fatal. Other profiles use strict binding by default.
 
 ### Cross-compiling
 
